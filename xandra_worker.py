@@ -2,36 +2,36 @@
 # -*- coding: utf-8 -*-
 """
 ================================================================================
-  xandra_worker.py — v13.2
-  Clean Recovery Stage 2: 150,000 → 156,000 (Hardened Release)
+  xandra_worker.py — v13.3
+  Clean Recovery Stage 2: 150,000 → 156,000 (Pre-flight Verified Release)
 ================================================================================
 
-تغييرات v13.2 عن v13.1:
-  1) Stratified Sampling 50/50 (dialogue/translation) عبر CLEAN_CATEGORY_INDEX
-     + تحقق مبكر من توزيع الفئات في load_clean_mixture + إصلاح batch_size=None.
-  2) قفل السرب الآمن: _is_stale(heartbeat > 30m AND locked_at > 1h)
-     + save_state مع 3 محاولات exponential backoff.
-  3) emergency_checkpoint يحدّث checkpoints/latest.pt + state.json
-     (last_crash_reason) لعدم خسارة أي تقدم عند التوقف الطارئ.
-  4) EMA (alpha=0.3) لحساب routing_shares و m_real_norm عبر الـ micro-batches.
-  5) USE_GRADIENT_CHECKPOINTING = False (تسريع ~25% + تجنب تعارض GC+DP على T4).
-  6) تجنب torch.load المزدوج لـ latest.pt، تحديث latest.pt كل حفظين،
-     random.seed(42) + torch.manual_seed(42)، filterwarnings(FutureWarning).
-     (os._exit(0) محفوظ بعد release_lock — يُغلق Kaggle بنظافة).
+تغييرات v13.3 عن v13.2 (4 تحسينات خفيفة — التحقق من smoke_test_graft.py):
+  1) HF_HUB_DISABLE_PROGRESS_BARS=1 قبل استيراد huggingface_hub — تقليل
+     ضجيج السجل من ~500 سطر/حفظ إلى ~5 سطر/حفظ.
+  2) init_sanity_check(model, tokenizer, device) قبل DataParallel — forward
+     pass على 3 نصوص AR/EN/RU والتحقق من: logits.std > 0.5، unique tokens > 1
+     (لمنع تكرار "AAAA")، drift < 0.20. يرفع RuntimeError عند الفشل.
+  3) توثيق التطعيم: state["graft_applied"] = True + state["graft_at"] بعد
+     apply_surgical_grafting (يُحفظ في state.json عبر save_state).
+  4) BatchPrefetcher: رسالة خطأ مع type(e).__name__ و repr(e) للتدقيق الجنائي.
+
+الدليل التجريبي (smoke_test_graft.py — ناجح 100%):
+  • grafting path: Missing=0, Unexpected=0, 148 tensors transferred
+  • routing gates: std ≈ 0.020 (He init سليم) عبر 8 blocks
+  • forward pass AR/EN/RU: logits.std ∈ {2.31, 2.81, 3.33}، unique tokens 4–7/7
 
 الهدف:
   تدريب XandraHEPL وحدها (165.7M — 4 فضاءات معرفية) لمدة 6,000 خطوة
-  (150,000 → 156,000) فوق base_150k.pt، دون Memory B أو LDR أو أي طبقات لاحقة.
+  (150,000 → 156,000) فوق base_150k.pt، دون Memory B أو LDR.
   step += 1 ← 6,000 تحديث AdamW فعلي (≈4.76 Epochs على 20,164 سجل).
 
 مصدر البيانات الحصري:
   smart-force/xandra-sft-corpus::clean_mixture_v2_1/
-  41 ملف parquet — 20,164 سجل — أعمدة:
-  text, prompt, response, language, category, source
+  41 ملف parquet — 20,164 سجل — stratified 50/50 (dialogue/translation).
 
 الخسارة:
   loss = (l_sft_resp + 0.01 * l_bal + 0.05 * l_gate) / GRAD_ACCUM_STEPS
-  حيث l_sft_resp يُحسب حصرياً على توكنات رد المساعد.
 """
 
 import os
@@ -66,6 +66,9 @@ for _pkg in ["huggingface_hub", "transformers", "pandas", "pyarrow"]:
     except ImportError:
         install(_pkg)
 
+# v13.3: تعطيل أشرطة تقدّم HuggingFace قبل استيراد huggingface_hub
+os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+
 from huggingface_hub import hf_hub_download, upload_file, HfApi
 from transformers import AutoTokenizer
 
@@ -98,7 +101,7 @@ os.environ["HF_TOKEN"] = HF_TOKEN
 HF_REPO = (
     INJECTED_HF_REPO
     if INJECTED_HF_REPO not in (_PLACEHOLDER_REPO, "", None)
-    else os.environ.get("HF_REPO", "smart-force/xandra-core-private")
+    else os.environ.get("HF_REPO", "smart-force/xandra-training-state")
 )
 HEPL_REPO = "smart-force/xandra-core-private"
 
@@ -107,7 +110,7 @@ SESSION_STARTED_AT = datetime.now(timezone.utc).isoformat()
 STARTUP_LOG = []
 
 # ──────────────────────────────────────────────────────────────────────────────
-# المعاملات المعتمدة — v13.2
+# المعاملات المعتمدة — v13.3
 # ──────────────────────────────────────────────────────────────────────────────
 VOCAB_SIZE       = 151646
 MODEL_DIM        = 512
@@ -137,7 +140,7 @@ GAMMA_L_KL       = 0.0        # لا L_KL في هذه الجولة
 
 TRAINING_STAGE   = "stage2_clean_recovery"
 USE_MIXED_PRECISION = True
-USE_GRADIENT_CHECKPOINTING = False    # v13.2: تعطيل GC على T4 (أسرع ~25%، يمنع تعارض GC+DP)
+USE_GRADIENT_CHECKPOINTING = False    # v13.2: تعطيل GC على T4
 USE_TORCH_COMPILE = False
 
 # Qwen2.5 tokenizer — تُحقَّق بعد التحميل
@@ -175,8 +178,6 @@ def _is_stale(lock, heartbeat_timeout_min=LOCK_HEARTBEAT_TIMEOUT_MIN,
               locked_timeout_hour=LOCK_LOCKED_AT_TIMEOUT_HOUR):
     """
     v13.2: قفل "قديم" iff last_heartbeat قديم (>30m) AND locked_at قديم (>1h).
-    الشرط المزدوج يحمي من الاستيلاء الخاطئ عندما تفشل رفعات HF العابرة،
-    بينما يسمح بالاستيلاء على قفل مات صاحبه فعلياً.
     """
     locked_at = lock.get('locked_at')
     last_hb = lock.get('last_heartbeat') or locked_at
@@ -351,7 +352,6 @@ def load_state():
 def save_state(state_dict, _retries=3):
     """
     v13.2: 3 محاولات رفع مع exponential backoff (1s, 2s).
-    يقلل احتمال بقاء آخر heartbeat قديماً عند تعثر شبكة HF العابر.
     """
     last_exc = None
     for attempt in range(_retries):
@@ -426,7 +426,7 @@ def load_tokenizer():
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Clean Mixture Loader — v13.2 الحصري
+# Clean Mixture Loader — v13.3
 # ──────────────────────────────────────────────────────────────────────────────
 CLEAN_DATASET_REPO = "smart-force/xandra-sft-corpus"
 CLEAN_MIXTURE_DIR = "clean_mixture_v2_1"
@@ -452,8 +452,7 @@ def _safe_str(v):
 def load_clean_mixture():
     """
     تحميل جميع ملفات clean_mixture_v2_1/mixture_v2_1_part_*.parquet
-    الـ 41 من smart-force/xandra-sft-corpus وتخزينها في الذاكرة.
-    v13.2: تحقق مبكر من توزيع الفئات (لا يبدأ التدريب على توزيع فاسد).
+    مع تحقق مبكر من توزيع الفئات (v13.2).
     """
     global CLEAN_RECORDS, CLEAN_CATEGORY_INDEX
 
@@ -530,12 +529,10 @@ def load_clean_mixture():
     if total == 0:
         raise RuntimeError("❌ لم يتم تحميل أي سجل من clean_mixture_v2_1!")
 
-    # v13.2: تحقق صريح من كلا الفئتين قبل بدء التدريب
     if n_dialogue < 100 or n_translation < 100:
         raise RuntimeError(
             f"❌ توزيع فئات غير صالح: dialogue={n_dialogue}, "
-            f"translation={n_translation}. لا يمكن الضمان على التوازن 50/50. "
-            f"تحقق من مصدر البيانات قبل بدء التدريب."
+            f"translation={n_translation}. تحقق من مصدر البيانات."
         )
 
     imbalance_ratio = abs(n_dialogue - n_translation) / max(n_dialogue, n_translation, 1)
@@ -553,12 +550,6 @@ def load_clean_mixture():
 def get_batch(batch_size=None, max_len=MAX_LEN, tokenizer=None):
     """
     v13.2: Stratified Sampling 50/50 (dialogue/translation).
-    يضمن أن routing_shares يبقى ~[0.25, 0.25, 0.25, 0.25] →
-    drift ~ 0 → لا إيقاف كاذب من safety_monitor.
-
-    target_manifold:
-      dialogue:    يتناوب 1 (M_intu) / 2 (M_imag)
-      translation: يتناوب 0 (M_real) / 3 (M_rat)
     """
     global _CLEAN_DIALOGUE_TOGGLE, _CLEAN_TRANSLATION_TOGGLE
 
@@ -671,7 +662,8 @@ def build_response_mask(input_ids, attention_mask=None):
 def compute_response_only_loss(logits, labels, response_mask):
     """
     CE loss على توكنات رد المساعد فقط.
-    v13.1: F.cross_entropy(reduction='none') بدل F.log_softmax + gather (ذاكرة أقل ~50%).
+    v13.1: F.cross_entropy(reduction='none') بدل F.log_softmax + gather
+    (ذاكرة أقل ~50%).
     """
     shift_logits = logits[..., :-1, :].contiguous()
     shift_labels = labels[..., 1:].contiguous()
@@ -767,6 +759,7 @@ def build_hepl_model():
 def apply_surgical_grafting(model):
     """
     تحميل checkpoints/base_150k.pt وتطبيق graft_from_xandra_modern.
+    (من smoke_test_graft.py: 148 tensor منقول، Missing=0, Unexpected=0)
     """
     log_step("🩺 تنزيل checkpoints/base_150k.pt...")
     base_path = hf_hub_download(
@@ -815,6 +808,110 @@ def verify_m_real_norm(model, tokenizer):
         log_step(f"   ⚠️ تعذّر التحقق من M_real_norm: {type(e).__name__}: {e}")
 
 
+# ════════════════════════════════════════════════════════════════════════════
+# v13.3: دالة التحقق القبلي init_sanity_check — قبل DataParallel
+# ════════════════════════════════════════════════════════════════════════════
+def init_sanity_check(model, tokenizer, dev):
+    """
+    v13.3: Pre-flight forward pass على 3 نصوص AR/EN/RU قبل تشغيل التدريب.
+
+    الفحوصات:
+      • logits.std > 0.5 (النموذج لا يُخرج uniform logits)
+      • unique argmax tokens > 1 (لا "AAAA" mode)
+      • drift < 0.20 (توجيه متوازن في البداية — عتبة أوسع من DRIFT_MAX=0.15
+        لأن drift بعد grafting قد يكون أعلى قليلاً قبل التدريب)
+
+    يرفع RuntimeError عند أي فشل — يمنع استهلاك دقائق GPU على نموذج فاسد.
+    """
+    log_step("🔍 init_sanity_check — pre-flight forward pass (AR/EN/RU)...")
+
+    test_prompts = [
+        ("AR", "مرحبا كيف حالك؟"),
+        ("EN", "hi how are you?"),
+        ("RU", "Привет, как дела?"),
+    ]
+
+    raw_model = get_raw_model(model)
+    raw_model.eval()
+
+    all_ok = True
+    failures = []
+
+    with torch.no_grad():
+        for lang, prompt in test_prompts:
+            try:
+                ids = tokenizer(prompt, return_tensors='pt')['input_ids'].to(dev)
+                out = raw_model(ids, targets=ids, step=0)
+
+                logits = out.get("logits")
+                if logits is None:
+                    failures.append(f"{lang}: logits=None في مخرجات forward")
+                    all_ok = False
+                    continue
+
+                logit_std = float(logits.std().item())
+                preds = logits.argmax(dim=-1)[0].tolist()
+                unique_count = len(set(preds))
+                argmax_text = tokenizer.decode(preds, skip_special_tokens=True)[:60]
+
+                # routing_shares (إن وُجدت)
+                rs_str = "n/a"
+                drift_val = None
+                if out.get("routing_shares") is not None:
+                    rs = out["routing_shares"]
+                    if isinstance(rs, torch.Tensor):
+                        if rs.ndim > 1:
+                            rs = rs.mean(dim=0)
+                        rs_list = rs.detach().cpu().tolist()
+                        rs_str = str([f"{x:.4f}" for x in rs_list])
+                        # drift عن التوزيع المثالي [0.25 × 4]
+                        target_vals = [0.25, 0.25, 0.25, 0.25]
+                        drift_val = sum(
+                            abs(a - b) for a, b in zip(rs_list, target_vals)
+                        ) / 4.0
+
+                log_step(
+                    f"   [{lang}] logits.std={logit_std:.4f} | "
+                    f"unique_tokens={unique_count}/{len(preds)} | "
+                    f"argmax={argmax_text!r}"
+                )
+                log_step(f"        routing_shares={rs_str}")
+                if drift_val is not None:
+                    log_step(f"        drift={drift_val:.4f}")
+
+                # ─── الفحوصات ───────────────────────────────────────────
+                if logit_std <= 0.5:
+                    failures.append(
+                        f"{lang}: logits.std={logit_std:.4f} ≤ 0.5 (شبه uniform)"
+                    )
+                    all_ok = False
+                if unique_count <= 1:
+                    failures.append(
+                        f"{lang}: unique argmax tokens={unique_count} "
+                        f"(احتمال AAAA mode)"
+                    )
+                    all_ok = False
+                if drift_val is not None and drift_val > 0.20:
+                    failures.append(
+                        f"{lang}: drift={drift_val:.4f} > 0.20 (توجيه غير متوازن)"
+                    )
+                    all_ok = False
+
+            except Exception as e:
+                failures.append(f"{lang}: {type(e).__name__}: {e}")
+                all_ok = False
+
+    # إعادة النموذج إلى وضع التدريب
+    raw_model.train()
+
+    if not all_ok:
+        err_msg = "init_sanity_check failed:\n  - " + "\n  - ".join(failures)
+        log_step(f"❌ {err_msg}")
+        raise RuntimeError(err_msg)
+
+    log_step("✅ init_sanity_check PASSED — النموذج يُنتج توكنات متنوعة على AR/EN/RU")
+
+
 def build_optimizer(model):
     log_step("🧹 تهيئة AdamW (XandraHEPL فقط — LR peak=3.0e-5)...")
     return torch.optim.AdamW(
@@ -843,9 +940,11 @@ def warmup_lr_schedule(step):
     return LR_FLOOR + (LR_PEAK - LR_FLOOR) * cos_f
 
 
-def initialize_model_and_optimizer(tokenizer):
+def initialize_model_and_optimizer(tokenizer, state):
     """
     v13.2: torch.load مرة واحدة فقط.
+    v13.3: يضبط state["graft_applied"] للمسار المُختار.
+
     - latest_step ≥ TARGET_STEP → خروج مبكر.
     - START_STEP < latest_step < TARGET_STEP → استئناف (بدون grafting).
     - وإلا → grafting من base_150k.pt.
@@ -870,7 +969,6 @@ def initialize_model_and_optimizer(tokenizer):
         )
         ckpt = None
 
-    # v13.1/13.2: خروج مبكر إذا كان التدريب مكتملاً
     if latest_step >= TARGET_STEP:
         log_step(
             f"✅ التدريب مكتمل بالفعل عند {latest_step:,} — "
@@ -901,12 +999,17 @@ def initialize_model_and_optimizer(tokenizer):
                 log_step("   ✅ optimizer_state مُحمّل (الزخوم m/v مُستعادة)")
             except Exception as e:
                 log_step(f"   ⚠️ فشل تحميل optimizer_state: {e}")
+        state["graft_applied"] = False
         return model, optimizer, latest_step
 
     log_step("🩺 لا استئناف بعد 150,000 — البدء من base_150k.pt مع Surgical Grafting")
     model = apply_surgical_grafting(model)
     verify_m_real_norm(model, tokenizer)
     optimizer = build_optimizer(model)
+    # v13.3: توثيق التطعيم في state.json
+    state["graft_applied"] = True
+    state["graft_at"] = datetime.now(timezone.utc).isoformat()
+    state["graft_source"] = "checkpoints/base_150k.pt"
     return model, optimizer, START_STEP
 
 
@@ -949,9 +1052,8 @@ def _tensor_mean(value):
 # ──────────────────────────────────────────────────────────────────────────────
 def save_checkpoint(model, optimizer, step, loss, state, tag="latest"):
     """
-    v13.2: latest.pt يُحدَّث كل 2*SAVE_EVERY (أو عند TARGET_STEP)
-    لتقليل ضغط شبكة HF بنسبة ~25% دون تعريض التقدم للخطر
-    (emergency_checkpoint يُغطّي حالات التوقف القسري).
+    v13.2: latest.pt يُحدَّث كل LATEST_UPDATE_EVERY (2*SAVE_EVERY)
+    أو عند TARGET_STEP.
     """
     try:
         raw_model = get_raw_model(model)
@@ -967,7 +1069,7 @@ def save_checkpoint(model, optimizer, step, loss, state, tag="latest"):
                 'max_len': MAX_LEN,
                 'mixed_precision': USE_MIXED_PRECISION,
                 'gradient_checkpointing': USE_GRADIENT_CHECKPOINTING,
-                'model': 'XandraHEPL_v13_2',
+                'model': 'XandraHEPL_v13_3',
                 'params': sum(p.numel() for p in raw_model.parameters()),
                 'dim': MODEL_DIM,
                 'n_layers': N_LAYERS,
@@ -998,7 +1100,7 @@ def save_checkpoint(model, optimizer, step, loss, state, tag="latest"):
             except OSError:
                 pass
 
-        # v13.2: latest.pt كل 2*SAVE_EVERY أو عند TARGET_STEP
+        # v13.2: latest.pt كل LATEST_UPDATE_EVERY أو عند TARGET_STEP
         if tag != "latest":
             rel_step = step - START_STEP
             should_update_latest = (
@@ -1026,8 +1128,7 @@ def save_checkpoint(model, optimizer, step, loss, state, tag="latest"):
 
 def emergency_checkpoint(model, optimizer, step, reason, state=None):
     """
-    v13.2: يحدّث latest.pt + state.json (last_crash_reason) لضمان
-    أن الاستئناف القادم يبدأ من هذه النقطة الدقيقة، لا من آخر حفظ دوري.
+    v13.2: يحدّث latest.pt + state.json (last_crash_reason).
     """
     try:
         raw_model = get_raw_model(model)
@@ -1039,7 +1140,6 @@ def emergency_checkpoint(model, optimizer, step, reason, state=None):
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
 
-        # 1) احفظ emergency_step_X.pt (تحليل جنائي)
         local = f"emergency_step_{step}.pt"
         torch.save(checkpoint, local)
         upload_file(
@@ -1051,7 +1151,6 @@ def emergency_checkpoint(model, optimizer, step, reason, state=None):
         )
         log_step(f"🆘 تم رفع checkpoints/emergency_step_{step}.pt — السبب: {reason}")
 
-        # 2) حدّث latest.pt — نقطة الاستئناف الفعلية
         torch.save(checkpoint, "latest.pt")
         upload_file(
             path_or_fileobj="latest.pt",
@@ -1062,7 +1161,6 @@ def emergency_checkpoint(model, optimizer, step, reason, state=None):
         )
         log_step(f"💾 latest.pt محدَّث من emergency @ step {step}")
 
-        # 3) حدّث state.json
         if state is not None:
             state["current_step"] = step
             state["last_crash_reason"] = reason
@@ -1070,7 +1168,6 @@ def emergency_checkpoint(model, optimizer, step, reason, state=None):
             state["updated_at"] = datetime.now(timezone.utc).isoformat()
             save_state(state)
 
-        # 4) حذف emergency محلي
         if os.path.exists(local):
             try:
                 os.remove(local)
@@ -1085,7 +1182,7 @@ def emergency_checkpoint(model, optimizer, step, reason, state=None):
 # ──────────────────────────────────────────────────────────────────────────────
 def training_loop(model, optimizer, tokenizer, state):
     log_step("\n" + "═" * 70)
-    log_step("🚀 بدء حلقة التدريب v13.2 — Clean Recovery Stage 2 (Hardened)")
+    log_step("🚀 بدء حلقة التدريب v13.3 — Clean Recovery Stage 2 (Pre-flight Verified)")
     log_step(
         f"   من step {START_STEP:,} → {TARGET_STEP:,} "
         f"({TARGET_STEP - START_STEP:,} خطوة / تحديث AdamW فعلي)"
@@ -1134,7 +1231,11 @@ def training_loop(model, optimizer, tokenizer, state):
                     )
                     self.queue.put(batch, timeout=30)
                 except Exception as e:
-                    log_step(f"⚠️ خطأ في الـ prefetcher: {e}")
+                    # v13.3: رسالة خطأ مع نوع الاستثناء و repr
+                    log_step(
+                        f"⚠️ خطأ في الـ prefetcher: "
+                        f"{type(e).__name__}: {repr(e)}"
+                    )
                     time.sleep(1)
 
         def start(self):
@@ -1395,7 +1496,7 @@ def training_loop(model, optimizer, tokenizer, state):
 # ──────────────────────────────────────────────────────────────────────────────
 def main():
     log_step("=" * 70)
-    log_step("Xandra Hope — xandra_worker.py v13.2 (Hardened Release)")
+    log_step("Xandra Hope — xandra_worker.py v13.3 (Pre-flight Verified)")
     log_step("Clean Recovery Stage 2: 150,000 → 156,000")
     log_step(f"Worker: {WORKER_ID}")
     log_step(f"Session started: {SESSION_STARTED_AT}")
@@ -1418,7 +1519,11 @@ def main():
         init_assistant_header_pattern(tokenizer)
         load_clean_mixture()
 
-        model, optimizer, resume_step = initialize_model_and_optimizer(tokenizer)
+        # v13.3: نُمرّر state إلى initialize_model_and_optimizer لتسجيل graft_applied
+        model, optimizer, resume_step = initialize_model_and_optimizer(tokenizer, state)
+
+        # v13.3: init_sanity_check قبل DataParallel (النموذج لا يزال raw)
+        init_sanity_check(model, tokenizer, device)
 
         model = wrap_data_parallel(model)
 
@@ -1431,7 +1536,6 @@ def main():
     except Exception as e:
         log_step(f"❌ خطأ فادح: {type(e).__name__}: {e}")
         log_step(traceback.format_exc())
-        # v13.2: تسجيل سبب الانهيار في state قبل الخروج
         try:
             state["last_crash_reason"] = f"crash:{type(e).__name__}"
             state["last_crash_at"] = datetime.now(timezone.utc).isoformat()
