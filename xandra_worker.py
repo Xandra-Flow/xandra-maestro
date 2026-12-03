@@ -2,67 +2,9 @@
 # -*- coding: utf-8 -*-
 """
 ================================================================================
-  xandra_worker.py — v14.0
-  Clean Trilingual Stage 2: 150,000 → 166,000 (16,000 steps over base_150k.pt)
+  xandra_worker.py — v14.2
+  Clean Trilingual Stage 2: 150,000 → 166,000 (OOM & Balance Fixed)
 ================================================================================
-
-تغييرات v14.0 عن v13.3 (6 تحسينات جوهرية — المرحلة الثلاثية اللغوية):
-
-  1) مصدر البيانات: clean_mixture_v2_1/ (41 ملف، 20,164 سجل، فئتان)
-     → trilingual_sft_28k/ (54 ملف، ~27,000 سجل، ثلاث لغات + ثلاث فئات).
-     التحقق من مستودع HF (verify_trilingual_hf.py — 5,000 سجل):
-       • اللغات: EN 48.6% / AR 35.0% / RU 16.4%
-       • المجالات: knowledge 64.6% / dialogue 20.7% / translation 14.7%
-       • المصادر: cidar, alpaca-cleaned, openhermes-2.5, oasst2/{en,ru,ar},
-                  opus100/{en-ru, ar-en}, aya/ar, personality_seed
-       • جودة RU: 3.3% فقط "ملوّثة" وكلها أسماء تقنية (Python/docker/VMware)
-         — لا تلوّث فعلي. ChatML سليم 100%، لا باغ Q الفارغة.
-
-  2) ثلاث فئات بدل اثنتين: {knowledge, dialogue, translation} (بدل
-     {dialogue, translation}). load_clean_mixture يبني فهارس ثلاثية:
-     CLEAN_LANG_CATEGORY_INDEX[language][category] = [idx, ...]
-
-  3) Stratified Sampling مزدوج (لغوي × مجالي) في get_batch:
-       • لغوي: AR 40% / EN 35% / RU 25% (مستهدف التدريب — يعوّض نقص RU
-         الكمي 16.4% → 25% ثابت في كل دفعة)
-       • مجالي: knowledge 50% / dialogue 30% / translation 20%
-       • تحقيق: 27,000 × 0.40 × 0.50 = 5,400 عينة AR-knowledge متاحة
-         (نسبة للسجل الكلي ~10,530 AR) — وفيرة لا تُستنزف.
-
-  4) توجيه الفضاءات المعرفية (manifolds) المحدّث:
-       • knowledge    → 0 (موسوعي) أو 3 (تطبيقي) بالتبادل
-       • dialogue     → 1 (حوار مفتوح) أو 2 (حوار موجّه) بالتبادل
-       • translation  → 0 (ترجمة صرفة) أو 1 (ترجمة مع سياق) بالتبادل
-     (v13.3 كان: translation→{0,3}, dialogue→{1,2} فقط؛ أضفنا knowledge
-     واستبعنا routing 2/3 من translation لتجنّب تسرّب الترجمة لفضاء موسوعي.)
-
-  5) المعاملات: TARGET_STEP 156,000 → 166,000 (+10,000 خطوة لاستيعاب
-     الكوربوس الأكبر 27k بدل 20k ≈ 6,000 → 10,000 للحفاظ على كثافة 2 Epoch).
-     SAVE_EVERY 1,500 → 2,000 (8 checkpoints بدل 4 — تخزين أكثر أمانًا).
-     TELEMETRY_EVERY 250 → 250 (يبقى)، LATEST_UPDATE_EVERY يُعاد حسابه
-     تلقائيًا = 2 × SAVE_EVERY = 4,000.
-
-  6) مراقبة التوزيع: قياس دوري لنسبة AR/EN/RU الفعلية في آخر 250 دفعة
-     عبر LANG_EMA (alpha=0.3) وإصدار تحذير إن انحرفت عن المستهدف ±5%.
-     هذا يضمن أن Stratified Sampling يعمل فعلاً ولا ينحرف بفعل randomness.
-
-الدليل التجريبي الموروث من v13.3 (smoke_test_graft.py — ناجح 100%):
-  • grafting path: Missing=0, Unexpected=0, 148 tensors transferred
-  • routing gates: std ≈ 0.020 (He init سليم) عبر 8 blocks
-  • forward pass AR/EN/RU: logits.std ∈ {2.31, 2.81, 3.33}، unique tokens 4–7/7
-
-الهدف:
-  تدريب XandraHEPL وحدها (165.7M — 4 فضاءات معرفية) لمدة 10,000 خطوة
-  (150,000 → 166,000) فوق base_150k.pt، دون Memory B أو LDR.
-  step += 1 ← 10,000 تحديث AdamW فعلي (≈1.48 Epochs على 27,000 سجل).
-
-مصدر البيانات الحصري:
-  smart-force/xandra-sft-corpus::trilingual_sft_28k/
-  54 ملف parquet — ~27,000 سجل — ثلاثي اللغة (AR/EN/RU) والفئة (knowledge/
-  dialogue/translation).
-
-الخسارة:
-  loss = (l_sft_resp + 0.01 * l_bal + 0.05 * l_gate) / GRAD_ACCUM_STEPS
 """
 
 import os
@@ -76,11 +18,11 @@ import warnings
 import traceback
 from datetime import datetime, timezone, timedelta
 
+# v14.1: إعداد إدارة ذاكرة CUDA لمنع التجزئة (Fragmentation) وعلاج الـ OOM
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+
 warnings.filterwarnings('ignore', category=FutureWarning)
 
-# ──────────────────────────────────────────────────────────────────────────────
-# الواردات البرمجية
-# ──────────────────────────────────────────────────────────────────────────────
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -97,7 +39,6 @@ for _pkg in ["huggingface_hub", "transformers", "pandas", "pyarrow"]:
     except ImportError:
         install(_pkg)
 
-# v13.3: تعطيل أشرطة تقدّم HuggingFace قبل استيراد huggingface_hub
 os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
 
 from huggingface_hub import hf_hub_download, upload_file, HfApi
@@ -141,7 +82,7 @@ SESSION_STARTED_AT = datetime.now(timezone.utc).isoformat()
 STARTUP_LOG = []
 
 # ──────────────────────────────────────────────────────────────────────────────
-# المعاملات المعتمدة — v13.3
+# المعاملات المعتمدة — v14.2
 # ──────────────────────────────────────────────────────────────────────────────
 VOCAB_SIZE       = 151646
 MODEL_DIM        = 512
@@ -150,16 +91,16 @@ N_HEADS          = 8
 N_KV_HEADS       = 2
 MAX_LEN          = 512
 
-BATCH_SIZE       = 2          # لكل GPU — يتضاعف إلى 4 على T4 ×2
-GRAD_ACCUM_STEPS = 4          # Effective Batch Size = 2 × 2 GPUs × 4 = 16
+BATCH_SIZE       = 1          # v14.2: 2 → 1 لمنع OOM
+GRAD_ACCUM_STEPS = 8          # v14.2: 4 → 8 (Effective Batch Size = 16)
 PREFETCH_BATCHES = 2
 
 START_STEP       = 150_000
-TARGET_STEP      = 166_000          # v14.0: 156k → 166k (+10k لاستيعاب كوربوس 27k)
+TARGET_STEP      = 166_000
 WARMUP_STEPS     = 150
-SAVE_EVERY       = 2_000            # v14.0: 1,500 → 2,000 (8 checkpoints بدل 4)
+SAVE_EVERY       = 2_000
 TELEMETRY_EVERY  = 250
-LATEST_UPDATE_EVERY = 2 * SAVE_EVERY   # v13.2: تحديث latest.pt كل حفظين (= 4,000)
+LATEST_UPDATE_EVERY = 2 * SAVE_EVERY
 
 LR_PEAK          = 3.0e-5
 LR_WARMUP_START  = 1.0e-6
@@ -167,19 +108,17 @@ LR_FLOOR         = 3.0e-6
 
 ALPHA_L_BAL      = 0.01
 BETA_L_GATE      = 0.05
-GAMMA_L_KL       = 0.0        # لا L_KL في هذه الجولة
+GAMMA_L_KL       = 0.0
 
-TRAINING_STAGE   = "stage2_clean_trilingual"   # v14.0: clean_recovery → clean_trilingual
+TRAINING_STAGE   = "stage2_clean_trilingual"
 USE_MIXED_PRECISION = True
-USE_GRADIENT_CHECKPOINTING = False    # v13.2: تعطيل GC على T4
+USE_GRADIENT_CHECKPOINTING = False
 USE_TORCH_COMPILE = False
 
-# Qwen2.5 tokenizer — تُحقَّق بعد التحميل
 IM_START_ID = 151644
 IM_END_ID   = 151645
 PAD_ID      = 151643
 
-# عتبات المراقبة الثلاثية
 ENTROPY_MIN = 0.85
 ENTROPY_MAX = 1.45
 GINI_MAX    = 0.40
@@ -188,7 +127,6 @@ DRIFT_MAX   = 0.15
 M_REAL_NORM_MIN_RATIO = 0.30
 MAX_TIME_MINUTES = 570
 
-# v13.2: إعدادات EMA للمراقبة
 EMA_ALPHA = 0.3
 LOCK_HEARTBEAT_TIMEOUT_MIN = 30
 LOCK_LOCKED_AT_TIMEOUT_HOUR = 1
@@ -207,9 +145,6 @@ def log_step(msg):
 
 def _is_stale(lock, heartbeat_timeout_min=LOCK_HEARTBEAT_TIMEOUT_MIN,
               locked_timeout_hour=LOCK_LOCKED_AT_TIMEOUT_HOUR):
-    """
-    v13.2: قفل "قديم" iff last_heartbeat قديم (>30m) AND locked_at قديم (>1h).
-    """
     locked_at = lock.get('locked_at')
     last_hb = lock.get('last_heartbeat') or locked_at
     if not locked_at:
@@ -227,10 +162,6 @@ def _is_stale(lock, heartbeat_timeout_min=LOCK_HEARTBEAT_TIMEOUT_MIN,
 
 
 def acquire_lock():
-    """
-    طلب قفل التدريب — يمنع تشغيل عاملين في آن واحد.
-    v13.2: يعتمد على _is_stale(heartbeat+locked_at) بدل locked_at وحده.
-    """
     try:
         state = load_state()
         lock = state.get('training_lock', {})
@@ -281,9 +212,6 @@ def acquire_lock():
 
 
 def release_lock(state_dict, reason="completed"):
-    """
-    تحرير القفل بعد انتهاء الجلسة. PRESERVE_FIELDS: الحفاظ على تعديلات اللوحة.
-    """
     try:
         try:
             latest_path = hf_hub_download(
@@ -320,9 +248,6 @@ def release_lock(state_dict, reason="completed"):
 
 
 def heartbeat(state_dict, step):
-    """
-    نبضة قلب خفيفة — تحدّث state.json دون رفع checkpoint.
-    """
     try:
         if 'training_lock' not in state_dict:
             state_dict['training_lock'] = {}
@@ -381,9 +306,6 @@ def load_state():
 
 
 def save_state(state_dict, _retries=3):
-    """
-    v13.2: 3 محاولات رفع مع exponential backoff (1s, 2s).
-    """
     last_exc = None
     for attempt in range(_retries):
         try:
@@ -457,27 +379,18 @@ def load_tokenizer():
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Trilingual Mixture Loader — v14.0
+# Trilingual Mixture Loader — v14.2
 # ──────────────────────────────────────────────────────────────────────────────
 CLEAN_DATASET_REPO = "smart-force/xandra-sft-corpus"
-CLEAN_MIXTURE_DIR  = "trilingual_sft_28k"        # v14.0: clean_mixture_v2_1 → trilingual_sft_28k
-N_CLEAN_FILES      = 54                          # v14.0: 41 → 54 ملف parquet
+CLEAN_MIXTURE_DIR  = "trilingual_sft_28k"
+N_CLEAN_FILES      = 54
 
-# ثوابت Stratified Sampling المزدوج (لغوي × مجالي) — v14.0
 LANGUAGES       = ("AR", "EN", "RU")
 CATEGORIES      = ("knowledge", "dialogue", "translation")
 
-# نسب لغوية مستهدفة في كل دفعة (مجموع = 1.0)
 LANG_TARGET = {"AR": 0.40, "EN": 0.35, "RU": 0.25}
-# نسب مجالية مستهدفة في كل دفعة (مجموع = 1.0)
 CATEGORY_TARGET = {"knowledge": 0.50, "dialogue": 0.30, "translation": 0.20}
 
-# توجيه الفضاءات المعرفية حسب (الفئة، الـ toggle):
-#   knowledge    → 0 (موسوعي) / 3 (تطبيقي)   بالتبادل
-#   dialogue     → 1 (حوار مفتوح) / 2 (موجّه) بالتبادل
-#   translation  → 0 (ترجمة صرفة) / 1 (مع سياق) بالتبادل
-# (v13.3 كان: translation→{0,3}, dialogue→{1,2}؛ أضفنا knowledge وأزلنا
-#  تسرّب الترجمة للفضاء الموسوعي 3.)
 MANIFOLD_ROUTING = {
     "knowledge":    (0, 3),
     "dialogue":     (1, 2),
@@ -485,22 +398,13 @@ MANIFOLD_ROUTING = {
 }
 
 CLEAN_RECORDS = []
-# v14.0: فهارس مزدوجة [language][category] = [idx, ...]
 CLEAN_LANG_CATEGORY_INDEX = {
     "AR": {"knowledge": [], "dialogue": [], "translation": []},
     "EN": {"knowledge": [], "dialogue": [], "translation": []},
     "RU": {"knowledge": [], "dialogue": [], "translation": []},
 }
 _CLEAN_TOGGLE = {"knowledge": 0, "dialogue": 0, "translation": 0}
-# v14.0: عجز تراكمي لكل خلية (lang, cat) عبر الدفعات الصغيرة — يحل مشكلة
-# BATCH_SIZE صغير (4 على T4×2) حيث لا يمكن تمثيل 9 خلايا بدفعة واحدة.
-# يُستهلك العجز تدريجيًا على مدى GRAD_ACCUM_STEPS دفعات (مجموع = 16).
-_QUOTA_DEFICIT = {
-    (lang, cat): 0.0
-    for lang in ("AR", "EN", "RU")
-    for cat in ("knowledge", "dialogue", "translation")
-}
-# EMA لمراقبة التوزيع الفعلي عبر آخر دفعات (v14.0)
+
 _LANG_EMA = {"AR": 0.40, "EN": 0.35, "RU": 0.25}
 _LANG_EMA_ALPHA = 0.3
 
@@ -517,10 +421,6 @@ def _safe_str(v):
 
 
 def load_clean_mixture():
-    """
-    v14.0: تحميل جميع ملفات trilingual_sft_28k/part_*.parquet
-    وبناء فهارس مزدوجة [language][category] = [idx, ...].
-    """
     global CLEAN_RECORDS, CLEAN_LANG_CATEGORY_INDEX
 
     if CLEAN_RECORDS:
@@ -529,25 +429,22 @@ def load_clean_mixture():
     import pandas as pd
 
     log_step(
-        f"📥 تحميل Trilingual Mixture v14.0 — {N_CLEAN_FILES} ملف parquet "
+        f"📥 تحميل Trilingual Mixture v14.2 — {N_CLEAN_FILES} ملف parquet "
         f"من {CLEAN_DATASET_REPO}/{CLEAN_MIXTURE_DIR}/"
     )
 
     CLEAN_RECORDS = []
-    # إعادة تهيئة الفهارس (مزدوجة: لغة × فئة)
     CLEAN_LANG_CATEGORY_INDEX = {
         lang: {cat: [] for cat in CATEGORIES} for lang in LANGUAGES
     }
     skipped = 0
-    lang_raw_counter = {}     # للتشخيص إن جاء رمز لغة غير متوقع
+    lang_raw_counter = {}
 
     for part in range(1, N_CLEAN_FILES + 1):
-        # v14.0: نمط اسم الملف الفعلي على HF هو trilingual_sft_28k_part_0001.parquet..0054.parquet
-        # نضعه أولاً لتجنّب 54 طلب 404 عند الإقلاع (ملاحظة Gemini 2)
         candidates = [
-            f"{CLEAN_MIXTURE_DIR}/trilingual_sft_28k_part_{part:04d}.parquet",  # النمط الفعلي على HF (أولاً)
-            f"{CLEAN_MIXTURE_DIR}/part_{part:04d}.parquet",                      # احتياط (نمط قديم)
-            f"{CLEAN_MIXTURE_DIR}/mixture_v2_1_part_{part:04d}.parquet",         # احتياط (نمط v1.1)
+            f"{CLEAN_MIXTURE_DIR}/trilingual_sft_28k_part_{part:04d}.parquet",
+            f"{CLEAN_MIXTURE_DIR}/part_{part:04d}.parquet",
+            f"{CLEAN_MIXTURE_DIR}/mixture_v2_1_part_{part:04d}.parquet",
         ]
         local_pq = None
         last_err = None
@@ -587,22 +484,16 @@ def load_clean_mixture():
 
             category = _safe_str(row.get("category", "")).lower()
             if category not in CATEGORIES:
-                # v13.3 كان يحوّل أي فئة أخرى إلى "dialogue".
-                # v14.0: نحوّل إلى "knowledge" لأنه الفئة الأكبر (64.6%)
-                # وأكثر أمانًا من تحويل كل شيء إلى dialogue.
                 category = "knowledge"
 
             language = _safe_str(row.get("language", "")).upper()
-            # تسوية رموز اللغة (e.g., "ar", "Ar", "ARABIC" → "AR")
             lang_norm = {
                 "AR": "AR", "ARABIC": "AR",
                 "EN": "EN", "ENGLISH": "EN",
                 "RU": "RU", "RUSSIAN": "RU", "RUS": "RU",
             }.get(language, language)
             if lang_norm not in LANGUAGES:
-                # سجل اللغات غير المتوقعة للتشخيص
                 lang_raw_counter[language] = lang_raw_counter.get(language, 0) + 1
-                # أسقط السجل بدل تحويله عشوائيًا — أفضل من تلويث توزيع لغة
                 skipped += 1
                 continue
 
@@ -624,7 +515,6 @@ def load_clean_mixture():
             )
 
     total = len(CLEAN_RECORDS)
-    # ملخص اللغة × الفئة
     lang_cat_summary = {
         lang: {cat: len(CLEAN_LANG_CATEGORY_INDEX[lang][cat]) for cat in CATEGORIES}
         for lang in LANGUAGES
@@ -643,8 +533,6 @@ def load_clean_mixture():
     if total == 0:
         raise RuntimeError("❌ لم يتم تحميل أي سجل من trilingual_sft_28k!")
 
-    # تحقق من توفر عينة كافية لكل خلية (language × category) لتغذية
-    # Stratified Sampling دون استنزاف سريع.
     min_required_per_cell = 50
     empty_cells = []
     for lang in LANGUAGES:
@@ -655,10 +543,9 @@ def load_clean_mixture():
     if empty_cells:
         log_step(
             f"⚠️ تحذير: خلايا ناقصة (< {min_required_per_cell} سجل): "
-            f"{', '.join(empty_cells)} — قد ينحرف Stratified Sampling"
+            f"{', '.join(empty_cells)} — سيتم تعويضها ديناميكياً"
         )
 
-    # إنذار عن لغات غير متوقعة في البيانات
     if lang_raw_counter:
         log_step(
             f"⚠️ رموز لغة غير معترف بها (أُسقطت): {lang_raw_counter}"
@@ -667,20 +554,9 @@ def load_clean_mixture():
 
 def get_batch(batch_size=None, max_len=MAX_LEN, tokenizer=None):
     """
-    v14.0: Stratified Sampling مزدوج (لغوي × مجالي).
-      • لغوي: AR 40% / EN 35% / RU 25%  (LANG_TARGET)
-      • مجالي: knowledge 50% / dialogue 30% / translation 20%  (CATEGORY_TARGET)
-
-    الاستراتيجية — Micro-batch Rollover:
-      عند BATCH_SIZE صغير (e.g. 4 على T4×2) لا يمكن تمثيل 9 خلايا بمجموع 4.
-      لذا نحتفظ بـ "عجز تراكمي" لكل خلية عبر الدفعات، ونُضيف إليه حصة الدفعة
-      الحالية (batch_size * p_lang * p_cat) ثم نأخذ floor فقط. العجز ينتقل
-      للدفعة التالية. بعد GRAD_ACCUM_STEPS دفعات (مجموع = Effective Batch
-      = 16) يُستهلك العجز تمامًا → التوزيع النهائي على مستوى الخطوة مطابق
-      للمستهدف (AR40/EN35/RU25 × K50/D30/T20).
-
-    توجيه الفضاءات (MANIFOLD_ROUTING):
-      knowledge → {0,3}  | dialogue → {1,2}  | translation → {0,1}
+    v14.2: Weighted Random Choices مع Fallback داخل نفس اللغة.
+    يضمن الحفاظ على نسبة كل لغة (AR 40% / EN 35% / RU 25%) حتى لو كانت
+    بعض الفئات (مثل RU/knowledge) فارغة.
     """
     global _CLEAN_TOGGLE, _LANG_EMA
 
@@ -691,51 +567,40 @@ def get_batch(batch_size=None, max_len=MAX_LEN, tokenizer=None):
     if not CLEAN_RECORDS:
         raise RuntimeError("CLEAN_RECORDS فارغ — لم يتم تحميل Trilingual Mixture.")
 
-    # ── حساب الحصص المثالية لكل خلية (lang, cat) ─────────────────────────
-    # Micro-batch Rollover: نُضيف الحصة العائمة للدفعة الحالية إلى العجز
-    # التراكمي المتبقي من الدفعات السابقة، ثم نأخذ floor فقط. العجز المتبقي
-    # يُحفظ في _QUOTA_DEFICIT ويُستهلك في الدفعات اللاحقة.
-    quotas = {}
+    # v14.2: Fallback داخل نفس اللغة — توزيع وزن الفئة الفارغة على المتاحة
+    valid_cells = []
+    cell_weights = []
     for lang in LANGUAGES:
-        for cat in CATEGORIES:
-            cell_quota = batch_size * LANG_TARGET[lang] * CATEGORY_TARGET[cat]
-            # العجز التراكمي = ما تبقى من دفعات سابقة + حصة هذه الدفعة
-            accumulated = _QUOTA_DEFICIT[(lang, cat)] + cell_quota
-            take = int(accumulated)  # خذ الجزء الصحيح فقط
-            quotas[(lang, cat)] = take
-            _QUOTA_DEFICIT[(lang, cat)] = accumulated - take  # الباقي ينتقل
+        avail_cats = [c for c in CATEGORIES if CLEAN_LANG_CATEGORY_INDEX[lang][c]]
+        if not avail_cats:
+            continue
+        avail_cat_w = sum(CATEGORY_TARGET[c] for c in avail_cats)
+        for cat in avail_cats:
+            valid_cells.append((lang, cat))
+            # الحفاظ على وزن اللغة الأم، وإعادة توزيع وزن الفئة داخلياً
+            cell_weights.append(LANG_TARGET[lang] * (CATEGORY_TARGET[cat] / avail_cat_w))
 
-    # ── أخذ العينات لكل خلية ─────────────────────────────────────────────
+    if not valid_cells:
+        raise RuntimeError("❌ الكوربوس فارغ أو كل الفهارس فارغة.")
+
+    # تطبيع الأوزان عالمياً
+    total_w = sum(cell_weights)
+    cell_weights = [w / total_w for w in cell_weights]
+
     chosen_indices = []
     actual_lang_counts = {lang: 0 for lang in LANGUAGES}
-    empty_cells_used = []
-    for lang in LANGUAGES:
-        for cat in CATEGORIES:
-            n_cell = quotas[(lang, cat)]
-            if n_cell <= 0:
-                continue
-            pool = CLEAN_LANG_CATEGORY_INDEX[lang][cat]
-            if not pool:
-                # الخلية فارغة في الكوربوس — سجّل وتخطّ
-                empty_cells_used.append(f"{lang}/{cat}={n_cell}")
-                continue
-            picks = random.choices(pool, k=n_cell)
-            chosen_indices.extend(picks)
-            actual_lang_counts[lang] += n_cell
 
-    if empty_cells_used:
-        # مرّر تحذيرًا مرة كل 250 خطوة (نترك المراقبة للمتصل)
-        pass
-
-    if not chosen_indices:
-        raise RuntimeError(
-            "❌ لا توجد عينات صالحة لأي خلية — الكوربوس فارغ أو كل الفهارس فارغة."
-        )
+    for _ in range(batch_size):
+        cell_idx = random.choices(range(len(valid_cells)), weights=cell_weights, k=1)[0]
+        lang, cat = valid_cells[cell_idx]
+        pool = CLEAN_LANG_CATEGORY_INDEX[lang][cat]
+        
+        chosen_indices.append(random.choice(pool))
+        actual_lang_counts[lang] += 1
 
     random.shuffle(chosen_indices)
     samples = [CLEAN_RECORDS[i] for i in chosen_indices]
 
-    # ── توجيه الفضاءات المعرفية ──────────────────────────────────────────
     input_list = []
     manifold_list = []
     for rec in samples:
@@ -756,12 +621,10 @@ def get_batch(batch_size=None, max_len=MAX_LEN, tokenizer=None):
         input_list.append(toks)
         manifold_list.append(manifold)
 
-    # ── تحديث EMA للتوزيع اللغوي (للمراقبة) ───────────────────────────────
     actual_total = max(sum(actual_lang_counts.values()), 1)
     for lang in LANGUAGES:
         observed = actual_lang_counts[lang] / actual_total
-        _LANG_EMA[lang] = (EMA_ALPHA * observed
-                          + (1 - EMA_ALPHA) * _LANG_EMA[lang])
+        _LANG_EMA[lang] = (EMA_ALPHA * observed + (1 - EMA_ALPHA) * _LANG_EMA[lang])
 
     return {
         "input_ids": torch.stack(input_list),
@@ -770,7 +633,6 @@ def get_batch(batch_size=None, max_len=MAX_LEN, tokenizer=None):
 
 
 def get_lang_distribution_ema():
-    """v14.0: إرجاع EMA لنسبة كل لغة في آخر الدفعات (للمراقبة/التتبع)."""
     return dict(_LANG_EMA)
 
 
@@ -789,10 +651,6 @@ def init_assistant_header_pattern(tokenizer):
 
 
 def build_response_mask(input_ids, attention_mask=None):
-    """
-    قناع الإجابة: فقط محتوى الرد بعد <|im_start|>assistant\\n
-    مع تضمين <|im_end|> واستبعاد PAD_ID.
-    """
     B, T = input_ids.shape
     mask = torch.zeros_like(input_ids, dtype=torch.bool)
     header_ids = _ASSISTANT_HEADER_IDS
@@ -828,18 +686,12 @@ def build_response_mask(input_ids, attention_mask=None):
 
 
 def compute_response_only_loss(logits, labels, response_mask):
-    """
-    CE loss على توكنات رد المساعد فقط.
-    v13.1: F.cross_entropy(reduction='none') بدل F.log_softmax + gather
-    (ذاكرة أقل ~50%).
-    """
     shift_logits = logits[..., :-1, :].contiguous()
     shift_labels = labels[..., 1:].contiguous()
     shift_mask = response_mask[..., 1:].contiguous()
 
-    vocab_size = shift_logits.size(-1)
     loss_per_token = F.cross_entropy(
-        shift_logits.float().view(-1, vocab_size),
+        shift_logits.view(-1, shift_logits.size(-1)),
         shift_labels.view(-1),
         reduction='none',
     ).view(shift_labels.shape)
@@ -853,13 +705,8 @@ def compute_response_only_loss(logits, labels, response_mask):
 # المراقبة الثلاثية
 # ──────────────────────────────────────────────────────────────────────────────
 def compute_gate_metrics(routing_shares):
-    """
-    routing_shares: tensor [4] — 0=M_real, 1=M_intu, 2=M_imag, 3=M_rat
-    """
     s = routing_shares.detach().cpu().tolist()
-
     entropy = -sum(p * math.log(p + 1e-8) for p in s)
-
     sorted_s = sorted(s)
     n = len(sorted_s)
     total = sum(sorted_s)
@@ -925,10 +772,6 @@ def build_hepl_model():
 
 
 def apply_surgical_grafting(model):
-    """
-    تحميل checkpoints/base_150k.pt وتطبيق graft_from_xandra_modern.
-    (من smoke_test_graft.py: 148 tensor منقول، Missing=0, Unexpected=0)
-    """
     log_step("🩺 تنزيل checkpoints/base_150k.pt...")
     base_path = hf_hub_download(
         repo_id=HF_REPO,
@@ -976,21 +819,7 @@ def verify_m_real_norm(model, tokenizer):
         log_step(f"   ⚠️ تعذّر التحقق من M_real_norm: {type(e).__name__}: {e}")
 
 
-# ════════════════════════════════════════════════════════════════════════════
-# v13.3: دالة التحقق القبلي init_sanity_check — قبل DataParallel
-# ════════════════════════════════════════════════════════════════════════════
 def init_sanity_check(model, tokenizer, dev):
-    """
-    v13.3: Pre-flight forward pass على 3 نصوص AR/EN/RU قبل تشغيل التدريب.
-
-    الفحوصات:
-      • logits.std > 0.5 (النموذج لا يُخرج uniform logits)
-      • unique argmax tokens > 1 (لا "AAAA" mode)
-      • drift < 0.20 (توجيه متوازن في البداية — عتبة أوسع من DRIFT_MAX=0.15
-        لأن drift بعد grafting قد يكون أعلى قليلاً قبل التدريب)
-
-    يرفع RuntimeError عند أي فشل — يمنع استهلاك دقائق GPU على نموذج فاسد.
-    """
     log_step("🔍 init_sanity_check — pre-flight forward pass (AR/EN/RU)...")
 
     test_prompts = [
@@ -1022,7 +851,6 @@ def init_sanity_check(model, tokenizer, dev):
                 unique_count = len(set(preds))
                 argmax_text = tokenizer.decode(preds, skip_special_tokens=True)[:60]
 
-                # routing_shares (إن وُجدت)
                 rs_str = "n/a"
                 drift_val = None
                 if out.get("routing_shares") is not None:
@@ -1032,7 +860,6 @@ def init_sanity_check(model, tokenizer, dev):
                             rs = rs.mean(dim=0)
                         rs_list = rs.detach().cpu().tolist()
                         rs_str = str([f"{x:.4f}" for x in rs_list])
-                        # drift عن التوزيع المثالي [0.25 × 4]
                         target_vals = [0.25, 0.25, 0.25, 0.25]
                         drift_val = sum(
                             abs(a - b) for a, b in zip(rs_list, target_vals)
@@ -1047,7 +874,6 @@ def init_sanity_check(model, tokenizer, dev):
                 if drift_val is not None:
                     log_step(f"        drift={drift_val:.4f}")
 
-                # ─── الفحوصات ───────────────────────────────────────────
                 if logit_std <= 0.5:
                     failures.append(
                         f"{lang}: logits.std={logit_std:.4f} ≤ 0.5 (شبه uniform)"
@@ -1069,7 +895,6 @@ def init_sanity_check(model, tokenizer, dev):
                 failures.append(f"{lang}: {type(e).__name__}: {e}")
                 all_ok = False
 
-    # إعادة النموذج إلى وضع التدريب
     raw_model.train()
 
     if not all_ok:
@@ -1092,9 +917,6 @@ def build_optimizer(model):
 
 
 def warmup_lr_schedule(step):
-    """
-    Warmup 150 خطوة ثم Cosine Decay إلى 3.0e-6.
-    """
     relative = step - START_STEP
     if relative < 0:
         return LR_WARMUP_START
@@ -1109,14 +931,6 @@ def warmup_lr_schedule(step):
 
 
 def initialize_model_and_optimizer(tokenizer, state):
-    """
-    v13.2: torch.load مرة واحدة فقط.
-    v13.3: يضبط state["graft_applied"] للمسار المُختار.
-
-    - latest_step ≥ TARGET_STEP → خروج مبكر.
-    - START_STEP < latest_step < TARGET_STEP → استئناف (بدون grafting).
-    - وإلا → grafting من base_150k.pt.
-    """
     model = build_hepl_model()
 
     latest_step = 0
@@ -1174,16 +988,12 @@ def initialize_model_and_optimizer(tokenizer, state):
     model = apply_surgical_grafting(model)
     verify_m_real_norm(model, tokenizer)
     optimizer = build_optimizer(model)
-    # v13.3: توثيق التطعيم في state.json
     state["graft_applied"] = True
     state["graft_at"] = datetime.now(timezone.utc).isoformat()
     state["graft_source"] = "checkpoints/base_150k.pt"
     return model, optimizer, START_STEP
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# DataParallel
-# ──────────────────────────────────────────────────────────────────────────────
 def wrap_data_parallel(model):
     global BATCH_SIZE
     if N_GPUS > 1:
@@ -1215,14 +1025,7 @@ def _tensor_mean(value):
         return None
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Checkpoints
-# ──────────────────────────────────────────────────────────────────────────────
 def save_checkpoint(model, optimizer, step, loss, state, tag="latest"):
-    """
-    v13.2: latest.pt يُحدَّث كل LATEST_UPDATE_EVERY (2*SAVE_EVERY)
-    أو عند TARGET_STEP.
-    """
     try:
         raw_model = get_raw_model(model)
         checkpoint = {
@@ -1237,7 +1040,7 @@ def save_checkpoint(model, optimizer, step, loss, state, tag="latest"):
                 'max_len': MAX_LEN,
                 'mixed_precision': USE_MIXED_PRECISION,
                 'gradient_checkpointing': USE_GRADIENT_CHECKPOINTING,
-                'model': 'XandraHEPL_v14_0',
+                'model': 'XandraHEPL_v14_2',
                 'params': sum(p.numel() for p in raw_model.parameters()),
                 'dim': MODEL_DIM,
                 'n_layers': N_LAYERS,
@@ -1268,7 +1071,6 @@ def save_checkpoint(model, optimizer, step, loss, state, tag="latest"):
             except OSError:
                 pass
 
-        # v13.2: latest.pt كل LATEST_UPDATE_EVERY أو عند TARGET_STEP
         if tag != "latest":
             rel_step = step - START_STEP
             should_update_latest = (
@@ -1295,9 +1097,6 @@ def save_checkpoint(model, optimizer, step, loss, state, tag="latest"):
 
 
 def emergency_checkpoint(model, optimizer, step, reason, state=None):
-    """
-    v13.2: يحدّث latest.pt + state.json (last_crash_reason).
-    """
     try:
         raw_model = get_raw_model(model)
         checkpoint = {
@@ -1345,12 +1144,9 @@ def emergency_checkpoint(model, optimizer, step, reason, state=None):
         log_step(f"🆘 فشل emergency checkpoint: {e}")
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# حلقة التدريب الرئيسية
-# ──────────────────────────────────────────────────────────────────────────────
 def training_loop(model, optimizer, tokenizer, state):
     log_step("\n" + "═" * 70)
-    log_step("🚀 بدء حلقة التدريب v14.0 — Clean Trilingual Stage 2 (Pre-flight Verified)")
+    log_step("🚀 بدء حلقة التدريب v14.2 — Clean Trilingual Stage 2")
     log_step(
         f"   من step {START_STEP:,} → {TARGET_STEP:,} "
         f"({TARGET_STEP - START_STEP:,} خطوة / تحديث AdamW فعلي)"
@@ -1400,7 +1196,6 @@ def training_loop(model, optimizer, tokenizer, state):
                     )
                     self.queue.put(batch, timeout=30)
                 except Exception as e:
-                    # v13.3: رسالة خطأ مع نوع الاستثناء و repr
                     log_step(
                         f"⚠️ خطأ في الـ prefetcher: "
                         f"{type(e).__name__}: {repr(e)}"
@@ -1435,7 +1230,6 @@ def training_loop(model, optimizer, tokenizer, state):
     crash_reason = None
     final_saved = False
 
-    # v13.2: EMA للمراقبة عبر micro-batches
     ema_routing_shares = None
     ema_m_real = None
 
@@ -1480,7 +1274,6 @@ def training_loop(model, optimizer, tokenizer, state):
                     )
                     last_out = out_dict
 
-                    # v13.2: EMA لـ routing_shares و m_real_norm
                     if out_dict.get("routing_shares") is not None:
                         _rs = out_dict["routing_shares"].detach()
                         if _rs.ndim > 1:
@@ -1556,7 +1349,6 @@ def training_loop(model, optimizer, tokenizer, state):
             step += 1
             running_loss = accum_loss
 
-            # ─── KillSwitch: M_real_norm (EMA) ─────────────────────────────
             if ema_m_real is not None:
                 if m_real_norm_baseline is None:
                     m_real_norm_baseline = ema_m_real
@@ -1580,7 +1372,6 @@ def training_loop(model, optimizer, tokenizer, state):
                         crash_reason = "m_real_kill_switch"
                         break
 
-            # ─── المراقبة الثلاثية (EMA، بعد 100 خطوة إحماء) ──────────────
             if ema_routing_shares is not None and step >= START_STEP + 100:
                 metrics = compute_gate_metrics(ema_routing_shares)
                 violated, vmsg = check_safety_violation(metrics, step)
@@ -1592,7 +1383,6 @@ def training_loop(model, optimizer, tokenizer, state):
                     crash_reason = "safety_monitor"
                     break
 
-            # ─── Telemetry (EMA) ──────────────────────────────────────────
             if step - last_telemetry_step >= TELEMETRY_EVERY:
                 metrics = None
                 if ema_routing_shares is not None:
@@ -1616,7 +1406,6 @@ def training_loop(model, optimizer, tokenizer, state):
                         f"drift={metrics['drift']:.4f} | "
                         f"shares={metrics['shares']}"
                     )
-                # v14.0: مراقبة توزيع اللغات الفعلي (EMA) مقابل المستهدف
                 lang_ema = get_lang_distribution_ema()
                 target_str = "AR40/EN35/RU25"
                 actual_str = (
@@ -1625,7 +1414,6 @@ def training_loop(model, optimizer, tokenizer, state):
                     f"RU={lang_ema['RU']*100:.1f}%"
                 )
                 log_step(f"   [LANG EMA] {actual_str}  (target {target_str})")
-                # إنذار عند انحراف ≥ 5% عن المستهدف لأي لغة
                 for _lang in LANGUAGES:
                     dev = abs(lang_ema[_lang] - LANG_TARGET[_lang])
                     if dev >= 0.05:
@@ -1638,7 +1426,6 @@ def training_loop(model, optimizer, tokenizer, state):
                 heartbeat(state, step)
                 last_telemetry_step = step
 
-            # ─── حفظ دوري ─────────────────────────────────────────────────
             if step % SAVE_EVERY == 0 and step > START_STEP:
                 save_checkpoint(
                     model, optimizer, step, running_loss, state,
@@ -1649,7 +1436,6 @@ def training_loop(model, optimizer, tokenizer, state):
                     log_step(f"✅ اكتمل التدريب حتى step {step:,}")
                     break
 
-        # نهاية while
         if step >= TARGET_STEP:
             if not final_saved:
                 save_checkpoint(
@@ -1677,18 +1463,14 @@ def training_loop(model, optimizer, tokenizer, state):
         log_step("🛑 Prefetcher stopped")
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Main
-# ──────────────────────────────────────────────────────────────────────────────
 def main():
     log_step("=" * 70)
-    log_step("Xandra Hope — xandra_worker.py v14.0 (Pre-flight Verified)")
+    log_step("Xandra Hope — xandra_worker.py v14.2 (OOM & Balance Fixed)")
     log_step("Clean Trilingual Stage 2: 150,000 → 166,000")
     log_step(f"Worker: {WORKER_ID}")
     log_step(f"Session started: {SESSION_STARTED_AT}")
     log_step("=" * 70)
 
-    # v13.2: بذور إعادة الإنتاجية
     random.seed(42)
     torch.manual_seed(42)
     if torch.cuda.is_available():
@@ -1705,10 +1487,8 @@ def main():
         init_assistant_header_pattern(tokenizer)
         load_clean_mixture()
 
-        # v13.3: نُمرّر state إلى initialize_model_and_optimizer لتسجيل graft_applied
         model, optimizer, resume_step = initialize_model_and_optimizer(tokenizer, state)
 
-        # v13.3: init_sanity_check قبل DataParallel (النموذج لا يزال raw)
         init_sanity_check(model, tokenizer, device)
 
         model = wrap_data_parallel(model)
