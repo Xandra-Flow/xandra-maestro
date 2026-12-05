@@ -772,33 +772,36 @@ BATCH_SIZE = 1
 GRAD_ACCUM_STEPS = 8
 PREFETCH_BATCHES = 2
 
-# عدّاد Stage 3 مستقل
-TCA_TARGET_STEPS = 2_000
-BASE_GLOBAL_STEP = 150_000
-WARMUP_STEPS = 150
+# Stage 4 — LDR Alignment (168,000 → 170,000)
+# STAGE_TARGET_STEPS = طول المرحلة الجديدة (2,000 خطوة إضافية فقط)
+# TCA_TARGET_STEPS   = alias للأجزاء الداخلية التي تقرأ الاسم القديم
+STAGE_TARGET_STEPS = 2_000
+TCA_TARGET_STEPS   = STAGE_TARGET_STEPS   # compatibility alias
+BASE_GLOBAL_STEP   = 168_000              # قاعدة Stage 4 (آخر checkpoint من Stage 3)
+WARMUP_STEPS       = 100                   # إحماء حقيقي لأول 100 خطوة من Stage 4
 SAVE_EVERY = 2_000
 TELEMETRY_EVERY = 250
 LATEST_UPDATE_EVERY = 2 * SAVE_EVERY
 SAFETY_START_STEP = 1200  # بعد انتهاء انحياز M_real (1000) + هامش
 
-LR_PEAK = 3.0e-5
+LR_PEAK = 2.0e-5                          # Stage 4: أهدأ من Stage 3 (3e-5 → 2e-5)
 LR_WARMUP_START = 1.0e-6
-LR_FLOOR = 3.0e-6
+LR_FLOOR = 2.0e-6                          # Stage 4 floor متناسق
 
 ALPHA_L_BAL = 0.01
 BETA_L_GATE = 0.05
 LAMBDA_CALIB = 0.10
 LAMBDA_DIAL = 0.25
-LAMBDA_PROBE = 0.0
-LAMBDA_ANTI = 0.0
+LAMBDA_PROBE = 0.15                        # Stage 4: تفعيل خسارة المسبار P_phi
+LAMBDA_ANTI = 0.0                          # template_prior موحّد — لا حاجة لـ anti
 DIAL_MARGIN = 0.05
-LDR_TRAIN_PROBE = False
+LDR_TRAIN_PROBE = True                     # Stage 4: تفعيل تدريب Layer 3 (LDR)
 
 CE_CHUNK_TOKENS = 64
 USE_LOSS_CHECKPOINT = True
 
-MODEL_TAG = "XandraTCA_v15_3"
-TRAINING_STAGE = "stage3_tca_selfcontained"
+MODEL_TAG = "XandraTCA_v15_3"               # ثابت — لا يحجب latest.pt@168K
+TRAINING_STAGE = "stage4_ldr_alignment"
 USE_MIXED_PRECISION = True
 USE_GRADIENT_CHECKPOINTING = False
 
@@ -1543,8 +1546,19 @@ def check_safety_violation(metrics, step):
 
 
 def build_optimizer(model):
-    log_step(f"🧹 AdamW على XandraTCA الكامل — LR peak={LR_PEAK}")
-    return torch.optim.AdamW(model.parameters(), lr=LR_WARMUP_START,
+    # Stage 4: مجموعتا تعلم — حماية tok_emb المشترك مع lm_head/LDR/MemoryB
+    # tok_emb يُدرَّب بمعدل 0.1× (أهدأ بـ 10×) لمنع انزياح التضمين المشترك.
+    tok_emb_params = list(model.hepl.tok_emb.parameters())
+    tok_emb_ids = {id(p) for p in tok_emb_params}
+    other_params = [p for p in model.parameters() if id(p) not in tok_emb_ids]
+    log_step(f"🧹 AdamW Stage 4 — LR peak={LR_PEAK} | "
+             f"tok_emb group (n={len(tok_emb_params)}) × 0.1 = {LR_PEAK*0.1:.2e} | "
+             f"main group (n={len(other_params)}) @ {LR_PEAK:.2e}")
+    param_groups = [
+        {"params": other_params,   "lr": LR_WARMUP_START,        "weight_decay": 0.01},
+        {"params": tok_emb_params, "lr": LR_WARMUP_START * 0.1,  "weight_decay": 0.01},
+    ]
+    return torch.optim.AdamW(param_groups, lr=LR_WARMUP_START,
                              betas=(0.9, 0.95), eps=1e-8, weight_decay=0.01)
 
 
@@ -1747,6 +1761,27 @@ def initialize_model_and_optimizer(tokenizer, state):
             if ck_base + ck_tca != ck_global:
                 ck_base = ck_global - ck_tca
             if ck_tca >= TCA_TARGET_STEPS:
+                # ── Stage 4 entry: Stage 3 مكتمل في latest.pt — لا نخرج، نبدأ مرحلة جديدة ──
+                if TRAINING_STAGE == "stage4_ldr_alignment":
+                    log_step(f"🔄 Stage 3 مكتمل @ tca={ck_tca:,} (global={ck_global:,})")
+                    log_step(f"   Stage 4: إعادة ضبط tca_step=0، base={ck_global:,}، "
+                             f"تصفير optimizer_state لإحماء جديد (WARMUP={WARMUP_STEPS})")
+                    missing, unexpected = model.load_state_dict(clean_sd, strict=False)
+                    if "hepl.tok_emb.weight" in missing:
+                        raise RuntimeError("❌ hepl.tok_emb.weight مفقود في checkpoint كامل")
+                    if any(k.startswith(("memory_b.", "ldr.")) for k in missing):
+                        raise RuntimeError("❌ checkpoint v15_3 ناقص Layer 2/3")
+                    log_step(f"   ✅ TCA كامل محمّل (missing={len(missing)}, "
+                             f"unexpected={len(unexpected)})")
+                    optimizer = build_optimizer(model)   # ← optimizer طازج (لا load_state_dict)
+                    state["graft_applied"] = False
+                    state["resume_source"] = f"checkpoints/{fname}"
+                    state["resume_tag"] = tag
+                    state["latest_checkpoint_step"] = max(
+                        int(state.get("latest_checkpoint_step", 0)), ck_global)
+                    # ← tca_step=0 + base=ck_global(168,000) ⇒ global يبدأ من 168,000
+                    return model, optimizer, 0, ck_global
+                # ── (سلوك Stage 3 الأصلي يبقى لغير stage4) ──
                 log_step(f"✅ TCA مكتمل عند tca={ck_tca:,} (global={ck_global:,})")
                 release_lock(state, reason="already_completed")
                 os._exit(0)
@@ -1877,8 +1912,10 @@ def training_loop(model, optimizer, tokenizer, state, tca_step, base_global_step
                 crash_reason = "time_limit"
                 break
             current_lr = warmup_lr_schedule(step)
-            for pg in optimizer.param_groups:
-                pg['lr'] = current_lr
+            # Stage 4: مجموعتان — tok_emb يأخذ 0.1× من LR الأساسي
+            optimizer.param_groups[0]['lr'] = current_lr
+            if len(optimizer.param_groups) > 1:
+                optimizer.param_groups[1]['lr'] = current_lr * 0.1
             accum_loss = 0.0
             resp_acc = None
             for _micro in range(GRAD_ACCUM_STEPS):
@@ -1894,7 +1931,8 @@ def training_loop(model, optimizer, tokenizer, state, tca_step, base_global_step
                         + BETA_L_GATE * out["loss_gate"].mean()
                         + LAMBDA_CALIB * out["loss_cal"].mean()
                         + LAMBDA_DIAL * out["loss_dial"].mean()
-                        + LAMBDA_PROBE * out["loss_probe"].mean()
+                        + (LAMBDA_PROBE if step >= WARMUP_STEPS else 0.0) \
+                            * out["loss_probe"].mean()
                         + LAMBDA_ANTI * out["loss_anti"].mean()) / GRAD_ACCUM_STEPS
                 if not torch.isfinite(loss):
                     _emergency("non_finite_loss")
